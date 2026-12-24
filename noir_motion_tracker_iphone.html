@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090b12">
+<title>NOIR Motion Tracker</title>
+<style>
+:root{color-scheme:dark;--bg:#090b12;--panel:#131722;--line:#252c3b;--text:#eef2ff;--muted:#9aa5bb;--accent:#8b7cff;--green:#50e3a4}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 50% -10%,#20213b 0,var(--bg) 48%);color:var(--text);font:15px system-ui,-apple-system,sans-serif;padding:env(safe-area-inset-top) 14px env(safe-area-inset-bottom)}
+main{max-width:760px;margin:0 auto;padding:18px 0 30px}.brand{display:flex;align-items:center;justify-content:space-between;gap:12px}.brand h1{font-size:21px;letter-spacing:.12em;margin:0}.tag{font-size:11px;color:#c5beff;border:1px solid #514b88;border-radius:99px;padding:5px 9px}
+.sub{color:var(--muted);margin:7px 0 16px;font-size:13px}.stage{position:relative;background:#05070b;border:1px solid var(--line);border-radius:18px;overflow:hidden;aspect-ratio:3/4;max-height:68vh;display:grid;place-items:center}
+video,canvas{position:absolute;width:100%;height:100%;inset:0;object-fit:cover;transform:scaleX(-1)}canvas{pointer-events:none}
+.placeholder{padding:25px;text-align:center;color:var(--muted);max-width:300px}.placeholder strong{display:block;color:var(--text);font-size:17px;margin-bottom:8px}
+.hud{position:absolute;z-index:2;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;pointer-events:none}.pill{background:#080b13cc;border:1px solid #333b4d;border-radius:99px;padding:6px 10px;font-size:11px;backdrop-filter:blur(8px)}
+.controls,.stats,.settings{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:13px;margin-top:12px}
+.controls{display:grid;grid-template-columns:1fr 1fr;gap:9px}button,select{font:inherit;border-radius:11px;border:1px solid #394158;padding:11px;background:#202638;color:var(--text)}button.primary{background:var(--accent);border-color:var(--accent);color:white;font-weight:700}button:disabled{opacity:.45}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.stat{background:#0d111b;border-radius:11px;padding:10px}.stat b{display:block;font-size:20px}.stat span{font-size:11px;color:var(--muted)}
+.settings label{display:flex;justify-content:space-between;align-items:center;gap:12px;margin:9px 0;color:var(--muted);font-size:13px}.settings input{width:48%}
+.status{font-size:12px;color:var(--muted);margin:12px 3px;min-height:18px}.note{font-size:12px;color:var(--muted);line-height:1.5;margin:14px 3px}.error{color:#ff9c9c}
+</style>
+</head>
+<body>
+<main>
+  <header class="brand"><h1>NOIR MOTION TRACKER</h1><span class="tag">IPHONE · V1.0</span></header>
+  <p class="sub">Human pose + hand landmark tracking · On-device camera processing</p>
+
+  <section class="stage" id="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay"></canvas>
+    <div class="hud"><span class="pill" id="live">CAMERA OFF</span><span class="pill" id="fps">0 FPS</span></div>
+    <div class="placeholder" id="placeholder"><strong>Ready when you are</strong>Tap Start Camera, allow camera access, and stand where your full upper body and hands are visible.</div>
+  </section>
+
+  <section class="controls">
+    <button class="primary" id="start">Start Camera</button>
+    <button id="switch" disabled>Switch Camera</button>
+    <button id="pause" disabled>Pause Tracking</button>
+    <button id="stop" disabled>Stop Camera</button>
+  </section>
+
+  <section class="stats">
+    <div class="stat"><b id="poses">0</b><span>People detected</span></div>
+    <div class="stat"><b id="hands">0</b><span>Hands detected</span></div>
+    <div class="stat"><b id="points">0</b><span>Landmarks</span></div>
+  </section>
+
+  <section class="settings">
+    <label for="quality">Tracking quality
+      <select id="quality"><option value="lite">Fast (recommended)</option><option value="full">Higher detail</option></select>
+    </label>
+    <label for="sensitivity">Detection confidence <span id="confidenceValue">0.55</span></label>
+    <input id="sensitivity" type="range" min=".2" max=".9" step=".05" value=".55" style="width:100%">
+    <label><span>Show pose skeleton</span><input id="showPose" type="checkbox" checked></label>
+    <label><span>Show hand landmarks</span><input id="showHands" type="checkbox" checked></label>
+  </section>
+
+  <p class="status" id="status">Status: waiting to start.</p>
+  <p class="note">Privacy: video is processed in your browser; this page does not record or upload camera footage. The tracking models are downloaded from Google's MediaPipe model host when first started. Camera access requires HTTPS (or localhost). For best results, use good lighting and keep your hands in view.</p>
+</main>
+
+<script type="module">
+import {FilesetResolver, PoseLandmarker, HandLandmarker, DrawingUtils}
+  from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+const $ = id => document.getElementById(id);
+const video = $("video"), canvas = $("overlay"), ctx = canvas.getContext("2d");
+let stream = null, poseTask = null, handTask = null, running = false, paused = false;
+let facing = "user", lastVideoTime = -1, lastFrameTime = 0, frameCount = 0, fpsValue = 0;
+let drawing = null;
+
+const POSE_EDGES = [
+ [0,1],[1,2],[2,3],[3,7],[0,4],[4,5],[5,6],[6,8],
+ [9,10],[11,12],[11,13],[13,15],[15,17],[15,19],[15,21],[17,19],
+ [12,14],[14,16],[16,18],[16,20],[16,22],[18,20],
+ [11,23],[12,24],[23,24],[23,25],[25,27],[27,29],[29,31],[27,31],
+ [24,26],[26,28],[28,30],[30,32],[28,32]
+];
+const HAND_EDGES = [
+ [0,1],[1,2],[2,3],[3,4], [0,5],[5,6],[6,7],[7,8],
+ [5,9],[9,10],[10,11],[11,12], [9,13],[13,14],[14,15],[15,16],
+ [13,17],[17,18],[18,19],[19,20],[0,17]
+];
+
+function setStatus(message, isError=false) {
+  $("status").textContent = "Status: " + message;
+  $("status").classList.toggle("error", isError);
+}
+function resizeCanvas() {
+  const w = video.videoWidth || 640, h = video.videoHeight || 480;
+  canvas.width = w; canvas.height = h;
+}
+function clearStats() {
+  $("poses").textContent = "0"; $("hands").textContent = "0"; $("points").textContent = "0";
+}
+async function loadTrackers() {
+  if (poseTask && handTask) return;
+  setStatus("Loading tracking models…");
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  const quality = $("quality").value;
+  const poseModel = quality === "lite"
+    ? "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task"
+    : "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task";
+  const confidence = Number($("sensitivity").value);
+  const poseOptions = {
+    runningMode: "VIDEO", numPoses: 2,
+    minPoseDetectionConfidence: confidence,
+    minPosePresenceConfidence: confidence,
+    minTrackingConfidence: confidence
+  };
+  const handOptions = {
+    runningMode: "VIDEO", numHands: 4,
+    minHandDetectionConfidence: confidence,
+    minHandPresenceConfidence: confidence,
+    minTrackingConfidence: confidence
+  };
+  // Try GPU first; fall back to CPU if this iPhone/browser cannot create a GPU delegate.
+  try {
+    poseTask = await PoseLandmarker.createFromOptions(vision, {
+      ...poseOptions, baseOptions: {modelAssetPath: poseModel, delegate: "GPU"}
+    });
+  } catch (gpuError) {
+    poseTask = await PoseLandmarker.createFromOptions(vision, {
+      ...poseOptions, baseOptions: {modelAssetPath: poseModel, delegate: "CPU"}
+    });
+  }
+  try {
+    handTask = await HandLandmarker.createFromOptions(vision, {
+      ...handOptions, baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "GPU"
+      }
+    });
+  } catch (gpuError) {
+    handTask = await HandLandmarker.createFromOptions(vision, {
+      ...handOptions, baseOptions: {
+        modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+        delegate: "CPU"
+      }
+    });
+  }
+  drawing = new DrawingUtils(ctx);
+}
+async function startCamera() {
+  try {
+    $("start").disabled = true;
+    // End any previous animation loop/stream before restarting or switching cameras.
+    running = false;
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null;
+    await loadTrackers();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {facingMode: facing, width:{ideal:1280}, height:{ideal:720}}
+    });
+    video.srcObject = stream;
+    await video.play();
+    resizeCanvas();
+    running = true; paused = false; lastVideoTime = -1;
+    $("placeholder").style.display = "none";
+    $("live").textContent = "LIVE · TRACKING";
+    $("start").textContent = "Restart Camera";
+    $("start").disabled = false;
+    $("switch").disabled = false; $("pause").disabled = false; $("stop").disabled = false;
+    $("pause").textContent = "Pause Tracking";
+    setStatus("camera active; looking for a person and hands.");
+    requestAnimationFrame(trackFrame);
+  } catch (err) {
+    $("start").disabled = false;
+    setStatus(err.name === "NotAllowedError"
+      ? "camera permission denied. Allow camera access in Safari settings and try again."
+      : (err.message || "could not start camera. Use HTTPS and a supported browser."), true);
+  }
+}
+function drawConnections(landmarks, edges, color, radius=3) {
+  ctx.strokeStyle = color; ctx.lineWidth = Math.max(2, canvas.width/360);
+  for (const [a,b] of edges) {
+    const p=landmarks[a], q=landmarks[b];
+    if (!p || !q || p.visibility !== undefined && (p.visibility < .35 || q.visibility < .35)) continue;
+    ctx.beginPath(); ctx.moveTo(p.x*canvas.width,p.y*canvas.height);
+    ctx.lineTo(q.x*canvas.width,q.y*canvas.height); ctx.stroke();
+  }
+  ctx.fillStyle = color;
+  for (const p of landmarks) {
+    if (p.visibility !== undefined && p.visibility < .35) continue;
+    ctx.beginPath(); ctx.arc(p.x*canvas.width,p.y*canvas.height,radius,0,Math.PI*2); ctx.fill();
+  }
+}
+function trackFrame(now) {
+  if (!running) return;
+  if (paused) { requestAnimationFrame(trackFrame); return; }
+  if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) resizeCanvas();
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    try {
+      const timestamp = Math.round(now);
+      const poseResult = poseTask.detectForVideo(video, timestamp);
+      const handResult = handTask.detectForVideo(video, timestamp);
+      let pointCount = 0;
+      if ($("showPose").checked) {
+        for (const pose of poseResult.landmarks) {
+          drawConnections(pose, POSE_EDGES, "#8b7cff", Math.max(2,canvas.width/450));
+          pointCount += pose.length;
+        }
+      }
+      if ($("showHands").checked) {
+        for (const hand of handResult.landmarks) {
+          drawConnections(hand, HAND_EDGES, "#50e3a4", Math.max(2.5,canvas.width/400));
+          pointCount += hand.length;
+        }
+      }
+      $("poses").textContent = poseResult.landmarks.length;
+      $("hands").textContent = handResult.landmarks.length;
+      $("points").textContent = pointCount;
+    } catch (e) { setStatus("tracking hiccup: " + e.message, true); }
+  }
+  frameCount++;
+  if (now-lastFrameTime >= 1000) {
+    fpsValue = Math.round(frameCount*1000/(now-lastFrameTime));
+    $("fps").textContent = fpsValue + " FPS";
+    frameCount=0; lastFrameTime=now;
+  }
+  requestAnimationFrame(trackFrame);
+}
+function stopCamera() {
+  running = false; paused = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; video.srcObject = null;
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  $("live").textContent = "CAMERA OFF"; $("fps").textContent = "0 FPS";
+  $("start").disabled = false; $("start").textContent = "Start Camera";
+  $("switch").disabled = true; $("pause").disabled = true; $("stop").disabled = true;
+  $("placeholder").style.display = "block";
+  clearStats(); setStatus("camera stopped.");
+}
+$("start").addEventListener("click", startCamera);
+$("stop").addEventListener("click", stopCamera);
+$("switch").addEventListener("click", async () => { facing = facing === "user" ? "environment" : "user"; await startCamera(); });
+$("pause").addEventListener("click", () => {
+  paused = !paused;
+  $("pause").textContent = paused ? "Resume Tracking" : "Pause Tracking";
+  $("live").textContent = paused ? "PAUSED" : "LIVE · TRACKING";
+  if (paused) { ctx.clearRect(0,0,canvas.width,canvas.height); setStatus("tracking paused; camera remains active."); }
+  else setStatus("tracking resumed.");
+});
+$("sensitivity").addEventListener("input", () => $("confidenceValue").textContent = Number($("sensitivity").value).toFixed(2));
+$("quality").addEventListener("change", async () => {
+  if (running) {
+    stopCamera();
+    poseTask?.close(); handTask?.close(); poseTask=null; handTask=null;
+    await startCamera();
+  }
+});
+window.addEventListener("pagehide", stopCamera);
+if (!navigator.mediaDevices?.getUserMedia) setStatus("camera API unavailable. Open this page in Safari over HTTPS.", true);
+</script>
+</body>
+</html>
